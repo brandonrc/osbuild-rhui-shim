@@ -1,0 +1,88 @@
+---
+# provision.yml - Launch a RHEL 8.10 EC2 instance for the RHUI shim builder
+#
+# Usage:
+#   ansible-playbook provision.yml
+#
+# This creates a security group, launches the instance with IMDSv2 (hop limit=2),
+# and writes the instance IP to inventory/builders.yml for subsequent playbooks.
+
+- name: Provision RHEL 8.10 builder instance
+  hosts: localhost
+  gather_facts: false
+  become: false
+  vars:
+    sg_name: rhui-shim-builder-sg
+
+  tasks:
+    - name: Create security group for builder
+      amazon.aws.ec2_security_group:
+        name: "{{ sg_name }}"
+        description: "SSH access for RHUI shim builder"
+        region: "{{ aws_region }}"
+        rules:
+          - proto: tcp
+            ports: [22]
+            cidr_ip: 0.0.0.0/0
+            rule_desc: "SSH"
+        state: present
+      register: sg_result
+
+    - name: Launch RHEL 8.10 instance
+      amazon.aws.ec2_instance:
+        name: rhui-shim-builder
+        region: "{{ aws_region }}"
+        instance_type: "{{ ec2_instance_type }}"
+        image_id: "{{ ec2_rhel_ami }}"
+        key_name: "{{ aws_key_name }}"
+        security_group: "{{ sg_result.group_id }}"
+        metadata_options:
+          http_tokens: required
+          http_put_response_hop_limit: 2
+          http_endpoint: enabled
+        volumes:
+          - device_name: /dev/sda1
+            ebs:
+              volume_size: "{{ ec2_volume_size }}"
+              volume_type: gp3
+              delete_on_termination: true
+        wait: true
+        state: running
+        tags:
+          Project: rhui-shim
+          Purpose: osbuild-ami-builder
+      register: ec2_result
+
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for:
+        host: "{{ ec2_result.instances[0].public_ip_address }}"
+        port: 22
+        delay: 10
+        timeout: 300
+
+    - name: Write dynamic inventory for builders
+      ansible.builtin.copy:
+        content: |
+          ---
+          all:
+            children:
+              builders:
+                hosts:
+                  builder:
+                    ansible_host: {{ ec2_result.instances[0].public_ip_address }}
+                    instance_id: {{ ec2_result.instances[0].instance_id }}
+                    security_group_id: {{ sg_result.group_id }}
+        dest: "{{ playbook_dir }}/inventory/builders.yml"
+
+    - name: Display instance info
+      ansible.builtin.debug:
+        msg: |
+          Builder instance launched:
+            Instance ID: {{ ec2_result.instances[0].instance_id }}
+            Public IP:   {{ ec2_result.instances[0].public_ip_address }}
+            AMI:         {{ ec2_rhel_ami }}
+            Region:      {{ aws_region }}
+
+          Next steps:
+            ansible-playbook setup-shim.yml
+            ansible-playbook build-ami.yml

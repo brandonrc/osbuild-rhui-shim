@@ -1,0 +1,20 @@
+{
+  "x86_64": [
+    {
+      "name": "baseos",
+      "baseurl": "http://{{ rhui_proxy_listen }}:{{ rhui_proxy_port }}{{ baseos_path }}",
+      "gpgkey": {{ gpg_key_content.content | b64decode | to_json }},
+      "check_gpg": true,
+      "rhsm": false,
+      "module_hotfixes": true
+    },
+    {
+      "name": "appstream",
+      "baseurl": "http://{{ rhui_proxy_listen }}:{{ rhui_proxy_port }}{{ appstream_path }}",
+      "gpgkey": {{ gpg_key_content.content | b64decode | to_json }},
+      "check_gpg": true,
+      "rhsm": false,
+      "module_hotfixes": true
+    }
+  ]
+}

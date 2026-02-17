@@ -1,0 +1,48 @@
+---
+# teardown.yml - Terminate the builder instance and clean up resources
+#
+# Usage:
+#   ansible-playbook teardown.yml
+
+- name: Read builder inventory for instance details
+  hosts: builders
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Capture instance details for cleanup
+      ansible.builtin.set_fact:
+        cleanup_instance_id: "{{ instance_id }}"
+        cleanup_sg_id: "{{ security_group_id }}"
+      delegate_to: localhost
+
+- name: Tear down builder resources
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Terminate builder instance
+      amazon.aws.ec2_instance:
+        instance_ids:
+          - "{{ hostvars['builder']['cleanup_instance_id'] }}"
+        region: "{{ aws_region }}"
+        state: terminated
+        wait: true
+
+    - name: Wait for instance to fully terminate
+      ansible.builtin.pause:
+        seconds: 30
+
+    - name: Delete security group
+      amazon.aws.ec2_security_group:
+        group_id: "{{ hostvars['builder']['cleanup_sg_id'] }}"
+        region: "{{ aws_region }}"
+        state: absent
+
+    - name: Remove dynamic inventory file
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/inventory/builders.yml"
+        state: absent
+
+    - name: Cleanup complete
+      ansible.builtin.debug:
+        msg: "Builder instance and security group have been terminated and removed."

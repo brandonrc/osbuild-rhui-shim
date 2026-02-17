@@ -1,0 +1,10 @@
+---
+- name: Restart nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: restarted
+
+- name: Restart osbuild-composer
+  ansible.builtin.systemd:
+    name: osbuild-composer
+    state: restarted

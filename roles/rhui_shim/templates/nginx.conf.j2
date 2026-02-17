@@ -1,0 +1,53 @@
+worker_processes 1;
+error_log /var/log/nginx/error.log info;
+pid /run/nginx.pid;
+
+events {
+    worker_connections 128;
+}
+
+http {
+    access_log /var/log/nginx/rhui-access.log;
+
+    server {
+        listen {{ rhui_proxy_listen }}:{{ rhui_proxy_port }};
+        server_name localhost;
+
+        # Buffer settings for large RPM downloads
+        proxy_buffering on;
+        proxy_buffer_size 16k;
+        proxy_buffers 8 128k;
+        proxy_busy_buffers_size 256k;
+
+        # Timeouts for large package downloads
+        proxy_connect_timeout 60s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+
+        location / {
+            # Proxy to RHUI HTTPS backend
+            proxy_pass https://{{ rhui_host }};
+
+            # Upstream mTLS — present client cert to RHUI
+            proxy_ssl_certificate     {{ rhui_sslclientcert }};
+            proxy_ssl_certificate_key {{ rhui_sslclientkey }};
+
+            # Verify the RHUI server certificate
+            proxy_ssl_trusted_certificate {{ rhui_sslcacert }};
+            proxy_ssl_verify       on;
+            proxy_ssl_verify_depth 4;
+
+            # TLS settings
+            proxy_ssl_protocols    TLSv1.2 TLSv1.3;
+            proxy_ssl_server_name  on;
+            proxy_ssl_session_reuse on;
+
+            # Inject RHUI authentication headers
+            include {{ rhui_header_dir }}/rhui-headers.conf;
+
+            # Pass the correct Host header to upstream
+            proxy_set_header Host {{ rhui_host }};
+            proxy_set_header Accept-Encoding "";
+        }
+    }
+}

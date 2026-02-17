@@ -1,0 +1,7 @@
+---
+rhui_proxy_port: 8080
+rhui_proxy_listen: "127.0.0.1"
+rhui_header_dir: /etc/nginx/rhui-headers
+rhui_repos_to_proxy:
+  - baseos
+  - appstream

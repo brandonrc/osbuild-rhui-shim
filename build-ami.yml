@@ -1,0 +1,108 @@
+---
+# build-ami.yml - Build a base RHEL 8.10 AMI using osbuild-composer
+#
+# Usage:
+#   ansible-playbook build-ami.yml
+#
+# Prerequisites:
+#   - Run provision.yml then setup-shim.yml first
+
+- name: Build base RHEL 8.10 AMI
+  hosts: builders
+  vars:
+    blueprint_name: base-rhel8
+    compose_type: ami
+    compose_poll_interval: 30
+    compose_timeout: 3600
+
+  tasks:
+    - name: Push blueprint
+      ansible.builtin.copy:
+        dest: /tmp/base-rhel8.toml
+        content: |
+          name = "{{ blueprint_name }}"
+          description = "Base RHEL 8.10 AMI built via RHUI shim"
+          version = "1.0.0"
+          distro = "{{ blueprint_distro }}"
+
+          [[packages]]
+          name = "cloud-init"
+          version = "*"
+
+          [[packages]]
+          name = "chrony"
+          version = "*"
+
+          [[packages]]
+          name = "insights-client"
+          version = "*"
+
+          [customizations.services]
+          enabled = ["sshd", "chronyd", "cloud-init", "cloud-init-local", "cloud-config", "cloud-final"]
+        mode: "0644"
+
+    - name: Push blueprint to osbuild-composer
+      ansible.builtin.command: composer-cli blueprints push /tmp/base-rhel8.toml
+      changed_when: true
+
+    - name: Verify blueprint is registered
+      ansible.builtin.command: composer-cli blueprints list
+      register: bp_list
+      changed_when: false
+
+    - name: Assert blueprint exists
+      ansible.builtin.assert:
+        that:
+          - "blueprint_name in bp_list.stdout"
+        fail_msg: "Blueprint '{{ blueprint_name }}' not found in composer"
+
+    - name: Depsolve blueprint (verifies repo access)
+      ansible.builtin.command: "composer-cli blueprints depsolve {{ blueprint_name }}"
+      register: depsolve_result
+      changed_when: false
+
+    - name: Display depsolve result
+      ansible.builtin.debug:
+        msg: "{{ depsolve_result.stdout_lines[:10] }}... ({{ depsolve_result.stdout_lines | length }} packages resolved)"
+
+    - name: Start AMI compose
+      ansible.builtin.command: "composer-cli compose start {{ blueprint_name }} {{ compose_type }}"
+      register: compose_start
+
+    - name: Extract compose UUID
+      ansible.builtin.set_fact:
+        compose_uuid: "{{ compose_start.stdout | regex_search('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') }}"
+
+    - name: Display compose start info
+      ansible.builtin.debug:
+        msg: "Compose started: {{ compose_uuid }}"
+
+    - name: Wait for compose to complete
+      ansible.builtin.command: "composer-cli compose status"
+      register: compose_status
+      until: >
+        compose_uuid in compose_status.stdout and
+        ('FINISHED' in compose_status.stdout or 'FAILED' in compose_status.stdout)
+      retries: "{{ (compose_timeout / compose_poll_interval) | int }}"
+      delay: "{{ compose_poll_interval }}"
+      changed_when: false
+
+    - name: Check compose succeeded
+      ansible.builtin.assert:
+        that:
+          - "'FINISHED' in compose_status.stdout"
+        fail_msg: |
+          Compose failed! Status:
+          {{ compose_status.stdout }}
+
+          Check logs: journalctl -u osbuild-composer -n 100
+        success_msg: "Compose {{ compose_uuid }} finished successfully"
+
+    - name: Get compose info
+      ansible.builtin.command: "composer-cli compose info {{ compose_uuid }}"
+      register: compose_info
+      changed_when: false
+
+    - name: Display compose info
+      ansible.builtin.debug:
+        var: compose_info.stdout_lines

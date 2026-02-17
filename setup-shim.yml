@@ -1,0 +1,23 @@
+---
+# setup-shim.yml - Configure the RHUI nginx proxy and osbuild-composer
+#
+# Usage:
+#   ansible-playbook setup-shim.yml
+#
+# Prerequisites:
+#   - Run provision.yml first to create the builder instance
+#   - inventory/builders.yml must exist with the instance IP
+
+- name: Bootstrap Python on builder instance
+  hosts: builders
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Install python39 (required for Ansible modules on RHEL 8)
+      ansible.builtin.raw: dnf install -y python39
+      changed_when: true
+
+- name: Set up RHUI shim on builder instance
+  hosts: builders
+  roles:
+    - rhui_shim

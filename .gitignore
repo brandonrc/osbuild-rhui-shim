@@ -1,0 +1,12 @@
+# Dynamic inventory generated at runtime
+inventory/builders.yml
+
+# SSH keys
+*.pem
+
+# Ansible retry files
+*.retry
+
+# Python
+__pycache__/
+*.pyc

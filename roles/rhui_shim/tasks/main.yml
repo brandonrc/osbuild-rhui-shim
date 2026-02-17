@@ -1,0 +1,251 @@
+---
+# roles/rhui_shim/tasks/main.yml
+#
+# Sets up an nginx reverse proxy that injects RHUI authentication headers,
+# then configures osbuild-composer to use the proxy for package resolution.
+
+# ── Step 1: Fetch IMDS credentials (needed to resolve RHUI hostname) ──
+
+- name: Get IMDSv2 session token
+  ansible.builtin.uri:
+    url: http://169.254.169.254/latest/api/token
+    method: PUT
+    headers:
+      X-aws-ec2-metadata-token-ttl-seconds: "21600"
+    return_content: true
+  register: imds_token
+
+- name: Fetch instance identity document
+  ansible.builtin.uri:
+    url: http://169.254.169.254/latest/dynamic/instance-identity/document
+    headers:
+      X-aws-ec2-metadata-token: "{{ imds_token.content }}"
+    return_content: true
+  register: identity_doc
+
+- name: Fetch instance identity signature
+  ansible.builtin.uri:
+    url: http://169.254.169.254/latest/dynamic/instance-identity/signature
+    headers:
+      X-aws-ec2-metadata-token: "{{ imds_token.content }}"
+    return_content: true
+  register: identity_sig
+
+- name: Extract region from identity document
+  ansible.builtin.set_fact:
+    aws_instance_region: "{{ (identity_doc.content | from_json).region }}"
+
+- name: Encode RHUI headers (URL-safe base64, matching amazon-id plugin)
+  ansible.builtin.set_fact:
+    rhui_id: "{{ identity_doc.content | b64encode | replace('+', '-') | replace('/', '_') }}"
+    rhui_sig: "{{ identity_sig.content | trim | b64encode | replace('+', '-') | replace('/', '_') }}"
+
+# ── Step 2: Discover RHUI configuration from host ────────────────────
+
+- name: Find RHUI repo files
+  ansible.builtin.find:
+    paths: /etc/yum.repos.d
+    patterns: "*rhui*.repo"
+  register: rhui_repo_files
+
+- name: Fail if no RHUI repo files found
+  ansible.builtin.fail:
+    msg: "No RHUI repo files found in /etc/yum.repos.d/ — is this an AWS RHEL instance?"
+  when: rhui_repo_files.files | length == 0
+
+- name: Read RHUI repo file contents
+  ansible.builtin.slurp:
+    src: "{{ rhui_repo_files.files[0].path }}"
+  register: rhui_repo_content
+
+- name: Parse RHUI SSL cert paths from repo file
+  ansible.builtin.set_fact:
+    rhui_sslcacert: "{{ rhui_repo_content.content | b64decode | regex_search('sslcacert\\s*=\\s*(.+)', '\\1') | first | trim }}"
+    rhui_sslclientcert: "{{ rhui_repo_content.content | b64decode | regex_search('sslclientcert\\s*=\\s*(.+)', '\\1') | first | trim }}"
+    rhui_sslclientkey: "{{ rhui_repo_content.content | b64decode | regex_search('sslclientkey\\s*=\\s*(.+)', '\\1') | first | trim }}"
+
+- name: Extract RHUI hostname template and resolve REGION
+  ansible.builtin.set_fact:
+    rhui_host: "{{ rhui_repo_content.content | b64decode | regex_search('mirrorlist\\s*=\\s*https://([^/]+)/', '\\1') | first | trim | replace('REGION', aws_instance_region) }}"
+
+- name: Display discovered RHUI configuration
+  ansible.builtin.debug:
+    msg: |
+      Region:          {{ aws_instance_region }}
+      RHUI host:       {{ rhui_host }}
+      SSL CA cert:     {{ rhui_sslcacert }}
+      SSL client cert: {{ rhui_sslclientcert }}
+      SSL client key:  {{ rhui_sslclientkey }}
+
+# ── Step 3: Resolve mirrorlist URLs to get actual content paths ───────
+
+- name: Resolve BaseOS mirrorlist
+  ansible.builtin.command:
+    cmd: >
+      curl -sf
+      --cacert {{ rhui_sslcacert }}
+      --cert {{ rhui_sslclientcert }}
+      --key {{ rhui_sslclientkey }}
+      -H "X-RHUI-ID: {{ rhui_id }}"
+      -H "X-RHUI-SIGNATURE: {{ rhui_sig }}"
+      "https://{{ rhui_host }}/pulp/mirror/content/dist/rhel8/rhui/8/x86_64/baseos/os"
+  register: baseos_mirrorlist
+  changed_when: false
+
+- name: Resolve AppStream mirrorlist
+  ansible.builtin.command:
+    cmd: >
+      curl -sf
+      --cacert {{ rhui_sslcacert }}
+      --cert {{ rhui_sslclientcert }}
+      --key {{ rhui_sslclientkey }}
+      -H "X-RHUI-ID: {{ rhui_id }}"
+      -H "X-RHUI-SIGNATURE: {{ rhui_sig }}"
+      "https://{{ rhui_host }}/pulp/mirror/content/dist/rhel8/rhui/8/x86_64/appstream/os"
+  register: appstream_mirrorlist
+  changed_when: false
+
+- name: Parse content paths from mirrorlist responses
+  ansible.builtin.set_fact:
+    baseos_path: "{{ baseos_mirrorlist.stdout_lines[0] | regex_replace('https://[^/]+', '') }}"
+    appstream_path: "{{ appstream_mirrorlist.stdout_lines[0] | regex_replace('https://[^/]+', '') }}"
+
+- name: Display resolved content paths
+  ansible.builtin.debug:
+    msg: |
+      BaseOS path:    {{ baseos_path }}
+      AppStream path: {{ appstream_path }}
+
+# ── Step 4: Install and configure nginx ───────────────────────────────
+
+- name: Enable nginx module stream
+  ansible.builtin.command:
+    cmd: dnf module enable nginx:1.20 -y
+  register: nginx_module
+  changed_when: "'Nothing to do' not in nginx_module.stdout"
+
+- name: Install nginx
+  ansible.builtin.command:
+    cmd: dnf install -y nginx
+  register: nginx_install
+  changed_when: "'Nothing to do' not in nginx_install.stdout"
+
+- name: Allow nginx to make outbound connections (SELinux)
+  ansible.builtin.command:
+    cmd: setsebool -P httpd_can_network_connect 1
+  changed_when: true
+
+- name: Create RHUI header directory
+  ansible.builtin.file:
+    path: "{{ rhui_header_dir }}"
+    state: directory
+    mode: "0750"
+    owner: root
+    group: nginx
+
+- name: Write RHUI authentication headers for nginx
+  ansible.builtin.template:
+    src: rhui-headers.conf.j2
+    dest: "{{ rhui_header_dir }}/rhui-headers.conf"
+    mode: "0640"
+    owner: root
+    group: nginx
+  notify: Restart nginx
+
+- name: Write nginx configuration
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+    mode: "0644"
+    validate: "nginx -t -c %s"
+  notify: Restart nginx
+
+- name: Enable and start nginx
+  ansible.builtin.systemd:
+    name: nginx
+    enabled: true
+    state: started
+
+- name: Flush handlers to ensure nginx is running
+  ansible.builtin.meta: flush_handlers
+
+# ── Step 5: Verify the proxy works ────────────────────────────────────
+
+- name: Test proxy — fetch repomd.xml through nginx
+  ansible.builtin.uri:
+    url: "http://{{ rhui_proxy_listen }}:{{ rhui_proxy_port }}{{ baseos_path }}/repodata/repomd.xml"
+    return_content: true
+    status_code: 200
+  register: proxy_test
+  retries: 3
+  delay: 5
+
+- name: Confirm proxy is serving repo metadata
+  ansible.builtin.assert:
+    that:
+      - "'repomd' in proxy_test.content"
+    fail_msg: "Proxy test failed — repomd.xml not returned correctly"
+    success_msg: "RHUI proxy is working — repomd.xml fetched successfully"
+
+# ── Step 6: Install osbuild-composer ──────────────────────────────────
+
+- name: Install osbuild-composer and composer-cli
+  ansible.builtin.command:
+    cmd: dnf install -y osbuild-composer composer-cli
+  register: osbuild_install
+  changed_when: "'Nothing to do' not in osbuild_install.stdout"
+
+- name: Enable osbuild-composer socket
+  ansible.builtin.systemd:
+    name: osbuild-composer.socket
+    enabled: true
+    state: started
+
+# osbuild stages use #!/usr/bin/python3 shebang. On RHEL 8 with python39
+# installed, /usr/bin/python3 may point to python3.9 which lacks the osbuild
+# module. osbuild is only installed for platform-python (3.6), so we must
+# ensure /usr/bin/python3 resolves to /usr/libexec/platform-python.
+- name: Ensure python3 alternative points to platform-python (for osbuild stages)
+  ansible.builtin.command:
+    cmd: alternatives --install /usr/bin/python3 python3 /usr/libexec/platform-python 5000
+  register: python3_alt
+  changed_when: "'adding' in python3_alt.stdout or python3_alt.rc == 0"
+
+# ── Step 7: Configure osbuild-composer repository overrides ───────────
+
+- name: Create osbuild-composer repositories directory
+  ansible.builtin.file:
+    path: /etc/osbuild-composer/repositories
+    state: directory
+    mode: "0755"
+
+- name: Read GPG key from host
+  ansible.builtin.slurp:
+    src: /etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release
+  register: gpg_key_content
+
+- name: Write osbuild-composer repository overrides
+  ansible.builtin.template:
+    src: osbuild-repos.json.j2
+    dest: "/etc/osbuild-composer/repositories/{{ item }}"
+    mode: "0644"
+  loop:
+    - rhel-8.json
+    - rhel-810.json
+    - rhel-8.10.json
+  notify: Restart osbuild-composer
+
+- name: Flush handlers to restart osbuild-composer
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for osbuild-composer to be ready
+  ansible.builtin.command: composer-cli status show
+  register: composer_status
+  retries: 10
+  delay: 5
+  until: composer_status.rc == 0
+  changed_when: false
+
+- name: Display osbuild-composer status
+  ansible.builtin.debug:
+    var: composer_status.stdout

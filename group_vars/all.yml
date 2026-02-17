@@ -1,0 +1,17 @@
+---
+# AWS configuration
+aws_region: us-east-1
+aws_key_name: rhui-shim-key
+
+# EC2 instance configuration
+ec2_instance_type: m5.xlarge
+ec2_volume_size: 50
+ec2_rhel_ami: ami-00d7536dfbfcab998  # RHEL-8.10.0_HVM-20260203-x86_64
+
+# RHUI proxy configuration
+rhui_proxy_port: 8080
+rhui_proxy_listen: "127.0.0.1"
+
+# osbuild-composer blueprint
+blueprint_name: base-rhel8
+blueprint_distro: rhel-810
